@@ -55,9 +55,17 @@ jobs:
     outputs:
       match: ${{ steps.match.outputs.match }}
     steps:
+      - name: Check out the merge commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.client_payload.after }}
+
+      # Ancestry is read from git, not the compare API: compare computes a diff, and GitHub
+      # answers it with HTTP 500 under load, which dropped the caller's job for that merge
+      # (machinerelations.ai MCP Registry publish 46688199820, 2026-12-01).
       - name: Confirm the merge is on the default branch
         env:
-          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
           BEFORE: ${{ github.event.client_payload.before }}
           AFTER: ${{ github.event.client_payload.after }}
         run: |
@@ -66,18 +74,12 @@ jobs:
             echo "::error::client_payload must carry 40-hex before and after commits."
             exit 1
           fi
-          base=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
-          # ahead or identical: $base contains $AFTER.
-          on_base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$AFTER...$base" --jq .status)
-          if [[ $on_base != ahead && $on_base != identical ]]; then
-            echo "::error::$AFTER is not on $base ($on_base); this event stands in only for a push to it."
+          # The checkout is shallow at $AFTER, so this fetches only the commits $BASE gained since.
+          git fetch --quiet --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          if ! git merge-base --is-ancestor "$AFTER" "origin/$BASE"; then
+            echo "::error::$AFTER is not on $BASE; this event stands in only for a push to it."
             exit 1
           fi
-
-      - name: Check out the merge commit
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.client_payload.after }}
 
       - name: Match the caller's push paths against before..after
         id: match
