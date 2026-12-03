@@ -362,6 +362,26 @@ class PublicationGate(unittest.TestCase):
                 self.assertEqual(sum(('-X' in c and 'PUT' in c) or c[:2] == ['pr', 'merge'] for c in calls), 1, r.stdout)
                 self.assertFalse(any('/dispatches' in str(c) or '/git/refs' in str(c) for c in calls))
 
+    # 2026-12-02: presspool.ai #337's merge call got a 502, then "Merge already in progress" (405)
+    # three times in 35 s. The gate gave up red, no later event came, and the green head sat open
+    # 17 hours until a seat merged it by hand. That refusal and a server error are retried longer;
+    # any other refusal still stops after four tries.
+    def test_a_merge_left_in_progress_by_a_server_error_is_retried_until_it_lands(self):
+        busy = 'Merge already in progress (HTTP 405)'
+        f = fixture(); f['fail'] = {'/pulls/1/merge': dict(times=1, message='Server Error (HTTP 502)', write=True), '/merge': dict(times=5, message=busy, write=True)}
+        r, merged, calls = self.run_gate(f)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), 7, r.stdout)
+        self.assertEqual(sum('/dispatches' in str(c) for c in calls), 1)
+        for message, tries in [(busy, 10), ('Base branch was modified. Review and try the merge again. (HTTP 405)', 4)]:
+            f = fixture(); f['fail'] = {'/merge': dict(times=99, message=message, write=True)}
+            with self.subTest(message=message):
+                r, merged, calls = self.run_gate(f)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn('GitHub refused to merge', r.stdout + r.stderr)
+                self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), tries, r.stdout)
+                self.assertFalse(any('/dispatches' in str(c) for c in calls))
+
     def test_a_dispatch_that_fails_after_the_claim_still_fails_the_evaluation(self):
         f = fixture(); f['fail'] = {'/dispatches': dict(times=99)}
         r, merged, calls = self.run_gate(f)
