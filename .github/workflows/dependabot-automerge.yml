@@ -566,7 +566,7 @@ jobs:
             # or when the base moved under a merge a moment ago (405): the merge is
             # retried briefly, since no later event may come to retry it.
             title=$(gh api "repos/$REPO/pulls/$PR" --jq .title)
-            for attempt in 1 2 3 4; do
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
               if merged=$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" \
                             -f commit_title="$title (#$PR)" 2>"$RUNNER_TEMP/merge.err"); then
                 after=$(jq -r .sha <<<"$merged")
@@ -618,6 +618,12 @@ jobs:
                 open) ;;
                 *) echo "::notice::Not merging #$PR: it is $state (judged head $SHA)."; exit 0 ;;
               esac
+              # A server error can leave GitHub's own merge of this head running, and GitHub
+              # answers "Merge already in progress" until it finishes or lets go (presspool.ai
+              # #337, 2026-12-02: a 502, then three such 405s in 35 s; no later event came and
+              # the green head sat open 17 hours). Those two keep trying for about three
+              # minutes, inside the job's five; any other refusal stops after four tries.
+              (( attempt < 4 )) || [[ $refusal == *"already in progress"* || $refusal == *"(HTTP 5"* ]] || break
             done
             echo "::error::GitHub refused to merge #$PR at its green head $SHA: $refusal"
             exit 1
