@@ -50,8 +50,8 @@ if '-X' in a and a[a.index('-X')+1] == 'PUT':
         (root / 'fixture.json').write_text(json.dumps(f))
         sys.stderr.write('gh: Head branch was modified. Review and try the merge again. (HTTP 409)\\n')
         sys.exit(1)
+    message = next((v.removeprefix('commit_message=') for v in a if v.startswith('commit_message=')), 'Old gate: no marker')
     if 'commit_then_error' in f:
-        message = next((v.removeprefix('commit_message=') for v in a if v.startswith('commit_message=')), 'Old gate: no marker')
         if f['commit_then_error'] == 'other': message = 'Another workflow merged this'
         (root / 'commit_message').write_text('Fixture (#1)\\n\\n' + message + '\\n')
         merge_sha = 'd'*40
@@ -77,7 +77,25 @@ if '-X' in a and a[a.index('-X')+1] == 'PUT':
     with (root / 'merges').open('a') as m: m.write('.')
     deadline = time.time() + 5
     while (root / 'merges').stat().st_size < int(os.environ.get('TOGETHER', '1')) and time.time() < deadline: time.sleep(0.01)
-    output({'sha': 'd'*40}); sys.exit(0)
+    # The merge commits once with one request's marker even when every caller gets 200.
+    first = False
+    try:
+        (root / 'merge_owner').mkdir()
+        first = True
+    except FileExistsError: pass
+    if first:
+        if f.get('successful_merge_elsewhere'): message = 'Another evaluation merged this'
+        (root / 'commit_message').write_text('Fixture (#1)\\n\\n' + message + '\\n')
+        f['pr'].update(state='closed', merged=True, merge_commit_sha='d'*40)
+        if f.get('merged_head_disagrees'): f['pr']['head']['sha'] = 'c'*40
+        updated = root / 'merged.json'
+        updated.write_text(json.dumps(f)); updated.replace(root / 'fixture.json')
+        (root / 'merge_ready').touch()
+    else:
+        deadline = time.time() + 3
+        while not (root / 'merge_ready').exists() and time.time() < deadline: time.sleep(0.01)
+        assert (root / 'merge_ready').exists()
+    output({'merged': True, 'sha': ('e' if f.get('response_sha_disagrees') else 'd')*40}); sys.exit(0)
 if url.endswith('/git/refs'):
     assert a[a.index('-X')+1] == 'POST' and 'ref=refs/editorial-merged/' + 'd'*40 in a and 'sha=' + 'd'*40 in a, a
     # GitHub creates a ref once and refuses every later create of it; claimed: it already exists.
@@ -130,6 +148,8 @@ elif '/pulls/' in url:
     count = int(count_file.read_text()) if count_file.exists() else 0
     count_file.write_text(str(count+1))
     p = f['pr'] if count < 2 else f.get('after', f['pr'])
+    if f.get('lagging_merge_read') and count == 2 and p['merged']:
+        p = dict(p, state='open', merged=False)
     if '--jq' in a: print(p['title'])
     else: output(p)
 elif '/actions/runs?' in url:
@@ -324,13 +344,27 @@ class PublicationGate(unittest.TestCase):
 
     # 2026-11-06: two evaluations of jaxonparrott.com #202's green head merged it at once. GitHub told
     # both their merge succeeded, with the same commit, and both sent editorial-merged, so two Search
-    # Indexing runs submitted the same pages. Only the evaluation that creates the claim ref sends.
+    # Indexing runs submitted the same pages. Only the proven merge owner can claim the event.
     def test_concurrent_evaluations_both_told_merged_send_one_dispatch(self):
         results, merged, calls = self.run_gate(together=2)
         for r in results: self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), 2, 'both merges succeeded')
         self.assertEqual(sum('/dispatches' in str(c) for c in calls), 1)
-        self.assertEqual(sorted('a concurrent evaluation claimed' in r.stdout for r in results), [False, True])
+        self.assertEqual(sum('/git/refs' in str(c) for c in calls), 1)
+        self.assertEqual(sorted('merged by another operation' in r.stdout for r in results), [False, True])
+
+    def test_success_response_does_not_bypass_merge_provenance(self):
+        for scenario, claims, code in [({}, 1, 0), ({'lagging_merge_read': True}, 1, 0),
+                                       ({'successful_merge_elsewhere': True}, 0, 0), ({'merged_head_disagrees': True}, 0, 0),
+                                       ({'response_sha_disagrees': True}, 0, 1)]:
+            with self.subTest(scenario=scenario):
+                f = fixture(); f.update(**scenario)
+                r, merged, calls = self.run_gate(f)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), 1)
+                self.assertEqual(sum('/git/refs' in str(c) for c in calls), claims)
+                self.assertEqual(sum('/dispatches' in str(c) for c in calls), claims)
+                if code: self.assertIn('merge response and PR disagree', r.stdout)
 
     def test_a_claim_that_cannot_be_settled_does_not_risk_a_duplicate_dispatch(self):
         server = 'Server Error (HTTP 502)'
