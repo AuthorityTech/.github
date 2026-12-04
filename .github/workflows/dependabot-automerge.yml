@@ -98,17 +98,16 @@ name: Auto-merge Gate (Reusable)
 # with client_payload {before, after, pr}: the default branch moved from before
 # to after, the squash commit. A successful merge is not ownership: GitHub told
 # two concurrent evaluations of jaxonparrott.com #202 that each had merged it,
-# with the same commit, and both sent the event. So an evaluation whose merge
-# succeeded first creates the ref refs/editorial-merged/<after>, with the
-# contents: write the merge already uses. GitHub creates a ref only once: the
-# evaluation that creates it sends the event, and one refused because the ref
-# already exists leaves it to that one. A claim that fails for any other reason
-# is retried briefly, then the event is sent anyway with a warning, since a
-# duplicate is better than a lost one. The refs stay: each points at a commit the
-# default branch already holds, no ruleset or workflow trigger matches refs
-# outside refs/heads and refs/tags, and deleting one would let a late evaluation
-# claim its merge again. A site workflow that does something after a merge
-# (search indexing, generated files) subscribes to it and calls
+# with the same commit, and both sent the event. With or without a merge
+# response, the exact PR head, squash SHA and a marker in the squash commit
+# identify the evaluation that made the merge. It then creates the ref
+# refs/editorial-merged/<after>, with the contents: write the merge already
+# uses. Only the evaluation that creates the ref sends the event. The claim is
+# not a delivery receipt: a dispatch has no idempotency key, so a lost dispatch
+# response is reported, not replayed.
+# The refs stay: each points at a commit the default branch already holds, and
+# deleting one would let a late evaluation claim its merge again. A site workflow
+# that runs after a merge (search indexing, generated files) subscribes and calls
 # editorial-merge-paths.yml, which applies that workflow's own push paths to
 # before..after. A workflow on deployment_status needs neither: Vercel's
 # deployment of the merge starts it. Dependabot merges send nothing: no
@@ -423,7 +422,9 @@ jobs:
           # default branch (christianlehman.com #132, 2026-11-11: a duplicate of #131,
           # which merged a minute earlier).
           pr_state() {
-            gh api "repos/$REPO/pulls/$PR" | jq -r --arg sha "$SHA" --arg repo "$REPO" --arg base "$base" --arg kind "$KIND" '
+            local pr=${1:-}
+            [[ -n $pr ]] || pr=$(gh api "repos/$REPO/pulls/$PR") || return
+            jq -r --arg sha "$SHA" --arg repo "$REPO" --arg base "$base" --arg kind "$KIND" '
               if .merged then "merged"
               elif .state != "open" then "closed"
               elif .head.sha != $sha then "moved"
@@ -431,7 +432,7 @@ jobs:
               elif $kind == "editorial" and (.head.repo.full_name != $repo or .base.ref != $base
                      or .user.login == "dependabot[bot]" or (.head.ref | startswith("land/"))) then "ineligible"
               elif .mergeable == false and .mergeable_state == "dirty" then "conflicting"
-              else "open" end'
+              else "open" end' <<<"$pr"
           }
           required='[]'
           vercel_contract=false
@@ -566,58 +567,47 @@ jobs:
             # or when the base moved under a merge a moment ago (405): the merge is
             # retried briefly, since no later event may come to retry it.
             title=$(gh api "repos/$REPO/pulls/$PR" --jq .title)
+            # All callers' GITHUB_TOKENs can appear as github-actions[bot], so the
+            # merge actor alone cannot distinguish an unrelated merger.
+            marker="Editorial-Gate-Request: $(cat /proc/sys/kernel/random/uuid)"
             for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              response_sha=
               if merged=$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" \
-                            -f commit_title="$title (#$PR)" 2>"$RUNNER_TEMP/merge.err"); then
-                after=$(jq -r .sha <<<"$merged")
-                echo "::notice::Merged #$PR at its judged head $SHA; merge commit $after."
-                # A successful merge is not ownership; the evaluation that creates the claim
-                # ref sends the dispatch (see the top of this file).
-                claim="refs/editorial-merged/$after"
-                claimed=false
-                for try in 1 2 3; do
-                  if gh api -X POST "repos/$REPO/git/refs" -f ref="$claim" -f sha="$after" >/dev/null 2>"$RUNNER_TEMP/claim.err"; then
-                    claimed=true
-                    break
-                  elif grep -q 'Reference already exists' "$RUNNER_TEMP/claim.err"; then
-                    # After a failed try, the ref may be this evaluation's own claim.
-                    (( try > 1 )) && break
-                    echo "::notice::#$PR is merged at $after; a concurrent evaluation claimed $claim, so that one sends editorial-merged."
-                    exit 0
-                  fi
-                  (( try == 3 )) || sleep $((try * 3))
-                done
-                [[ $claimed == true ]] || echo "::warning::#$PR is merged at $after, but $claim could not be claimed: $(tr '\n' ' ' <"$RUNNER_TEMP/claim.err" | head -c 160). Sending editorial-merged anyway; it may arrive twice."
-                before=$(gh api "repos/$REPO/commits/$after" --jq '.parents[0].sha')
-                payload=$(jq -nc --arg before "$before" --arg after "$after" --argjson pr "$PR" \
-                  '{event_type: "editorial-merged", client_payload: {before: $before, after: $after, pr: $pr}}')
-                for try in 1 2 3; do
-                  if gh api "repos/$REPO/dispatches" --input - <<<"$payload"; then
-                    echo "::notice::Sent editorial-merged for #$PR: $payload"
-                    exit 0
-                  fi
-                  sleep $((try * 5))
-                done
-                echo "::error::#$PR is merged at $after, but editorial-merged was not sent; its post-merge workflows did not start."
+                            -f commit_title="$title (#$PR)" -f commit_message="$marker" 2>"$RUNNER_TEMP/merge.err"); then
+                response_sha=$(jq -r 'select(.merged == true) | .sha // empty' <<<"$merged") || response_sha=
+                if [[ ! $response_sha =~ ^[0-9a-f]{40}$ ]]; then
+                  response_sha=
+                  refusal='Merge response missing a valid commit SHA (outcome unknown)'
+                fi
+              else
+                refusal=$(<"$RUNNER_TEMP/merge.err")
+              fi
+              if [[ -z $response_sha ]]; then
+                echo "Merge attempt $attempt did not return a confirmed merge: $refusal"
+                # GitHub can refuse for conflicts before the PR read shows them.
+                if [[ $refusal == *"merge conflicts"* ]]; then
+                  echo "::notice::Not merging #$PR: it is conflicting; GitHub refused the merge of $SHA for conflicts with its base."
+                  exit 0
+                fi
+                sleep $((attempt * 3))
+              fi
+              # A success response can precede the merged PR read. Retry the read,
+              # not the write, before deciding whether this evaluation owns the event.
+              for readback in 1 2 3 4; do
+                pr=$(gh api "repos/$REPO/pulls/$PR")
+                state=$(pr_state "$pr")
+                [[ $state != merged && -n $response_sha && $readback != 4 ]] || break
+                sleep $((readback * 3))
+              done
+              [[ $state != merged ]] || break
+              if [[ -n $response_sha ]]; then
+                echo "::error::GitHub reported merge $response_sha for #$PR at judged head $SHA, but the PR still reads $state; not dispatching."
                 exit 1
               fi
-              refusal=$(cat "$RUNNER_TEMP/merge.err" 2>/dev/null || true)
-              echo "Merge attempt $attempt refused: $refusal"
-              # GitHub recomputes mergeable after the base moves, so a read can still show
-              # it unknown while the merge is already refused for conflicts. The refusal
-              # settles it: a conflict is the author's, as in pr_state (jaxonparrott.com
-              # #329, 2026-11-19: four refusals, then a red gate run on main).
-              if [[ $refusal == *"merge conflicts"* ]]; then
-                echo "::notice::Not merging #$PR: it is conflicting; GitHub refused the merge of $SHA for conflicts with its base."
+              if [[ $state != open ]]; then
+                echo "::notice::Not merging #$PR: it is $state (judged head $SHA)."
                 exit 0
               fi
-              sleep $((attempt * 3))
-              state=$(pr_state)
-              case $state in
-                merged) echo "::notice::#$PR was merged by a concurrent evaluation of the same head; that one sends editorial-merged."; exit 0 ;;
-                open) ;;
-                *) echo "::notice::Not merging #$PR: it is $state (judged head $SHA)."; exit 0 ;;
-              esac
               # A server error can leave GitHub's own merge of this head running, and GitHub
               # answers "Merge already in progress" until it finishes or lets go (presspool.ai
               # #337, 2026-12-02: a 502, then three such 405s in 35 s; no later event came and
@@ -625,7 +615,57 @@ jobs:
               # minutes, inside the job's five; any other refusal stops after four tries.
               (( attempt < 4 )) || [[ $refusal == *"already in progress"* || $refusal == *"(HTTP 5"* ]] || break
             done
-            echo "::error::GitHub refused to merge #$PR at its green head $SHA: $refusal"
+            if [[ $state != merged ]]; then
+              echo "::error::GitHub refused to merge #$PR at its green head $SHA: $refusal"
+              exit 1
+            fi
+            if [[ $(jq -r '.head.sha' <<<"$pr") != "$SHA" ]]; then
+              echo "::notice::#$PR was merged at a different head than $SHA; this evaluation will not dispatch."
+              exit 0
+            fi
+            after=$(jq -r '.merge_commit_sha // empty' <<<"$pr")
+            if [[ ! $after =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::#$PR is merged at its judged head $SHA, but GitHub did not return a valid merge commit to reconcile."
+              exit 1
+            fi
+            if [[ -n $response_sha && $response_sha != "$after" ]]; then
+              echo "::error::#$PR merge response and PR disagree: $response_sha versus $after at judged head $SHA; not dispatching."
+              exit 1
+            fi
+            commit=$(gh api "repos/$REPO/commits/$after")
+            message=$(jq -er '.commit.message | strings' <<<"$commit")
+            if ! grep -Fxq "$marker" <<<"$message"; then
+              echo "::notice::#$PR was merged by another operation at $after; this evaluation will not dispatch."
+              exit 0
+            fi
+            echo "::notice::Confirmed this evaluation's merge of #$PR at its judged head $SHA; merge commit $after."
+            before=$(jq -er '.parents[0].sha | strings | select(test("^[0-9a-f]{40}$"))' <<<"$commit")
+            payload=$(jq -nc --arg before "$before" --arg after "$after" --argjson pr "$PR" \
+              '{event_type: "editorial-merged", client_payload: {before: $before, after: $after, pr: $pr}}')
+            claim="refs/editorial-merged/$after"
+            claimed=false
+            for try in 1 2 3; do
+              if gh api -X POST "repos/$REPO/git/refs" -f ref="$claim" -f sha="$after" >/dev/null 2>"$RUNNER_TEMP/claim.err"; then
+                claimed=true
+                break
+              elif grep -q 'Reference already exists' "$RUNNER_TEMP/claim.err"; then
+                # Following an uncertain create, we cannot tell whose claim it is.
+                (( try > 1 )) && break
+                echo "::notice::#$PR is merged at $after; a concurrent evaluation claimed $claim. The claim does not confirm delivery."
+                exit 0
+              fi
+              (( try == 3 )) || sleep $((try * 3))
+            done
+            if [[ $claimed != true ]]; then
+              echo "::error::#$PR is merged at $after, but ownership of $claim could not be confirmed; not dispatching."
+              cat "$RUNNER_TEMP/claim.err" >&2
+              exit 1
+            fi
+            if gh api "repos/$REPO/dispatches" --input - <<<"$payload"; then
+              echo "::notice::Sent editorial-merged for #$PR: $payload"
+              exit 0
+            fi
+            echo "::error::#$PR is merged at $after, but editorial-merged delivery unconfirmed; check subscriber runs for this commit before any replay."
             exit 1
           fi
 
