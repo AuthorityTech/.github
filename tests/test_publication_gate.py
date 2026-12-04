@@ -50,8 +50,24 @@ if '-X' in a and a[a.index('-X')+1] == 'PUT':
         (root / 'fixture.json').write_text(json.dumps(f))
         sys.stderr.write('gh: Head branch was modified. Review and try the merge again. (HTTP 409)\\n')
         sys.exit(1)
+    if 'commit_then_error' in f:
+        message = next((v.removeprefix('commit_message=') for v in a if v.startswith('commit_message=')), 'Old gate: no marker')
+        if f['commit_then_error'] == 'other': message = 'Another workflow merged this'
+        (root / 'commit_message').write_text('Fixture (#1)\\n\\n' + message + '\\n')
+        merge_sha = 'd'*40
+        if f.get('settle_after_busy'):
+            with (root / 'merges').open('a') as m: m.write('.')
+            if (root / 'merges').stat().st_size == 1:
+                sys.stderr.write('gh: Server Error (HTTP 502)\\n'); sys.exit(1)
+        f['pr'].update(state='closed', merged=True, merge_commit_sha=merge_sha)
+        (root / 'fixture.json').write_text(json.dumps(f))
+        if f.get('settle_after_busy'):
+            sys.stderr.write('gh: Merge already in progress (HTTP 405)\\n'); sys.exit(1)
+        elif f.get('empty_merge_response'):
+            sys.exit(0)
+        sys.stderr.write('gh: Server Error (HTTP 502)\\n'); sys.exit(1)
     if f.get('merged_elsewhere'):
-        f['pr']['merged'] = True
+        f['pr'].update(state='closed', merged=True, merge_commit_sha='d'*40)
         (root / 'fixture.json').write_text(json.dumps(f))
         sys.stderr.write('gh: Pull Request is not mergeable (HTTP 405)\\n')
         sys.exit(1)
@@ -73,7 +89,11 @@ if url.endswith('/git/refs'):
         output({'message': 'Reference already exists', 'status': '422'})
         sys.stderr.write('gh: Reference already exists (HTTP 422)\\n'); sys.exit(1)
     output({'ref': 'refs/editorial-merged/' + 'd'*40, 'object': {'sha': 'd'*40, 'type': 'commit'}}); sys.exit(0)
-if url.endswith('/dispatches'): sys.exit(0)
+if url.endswith('/dispatches'):
+    assert json.load(sys.stdin) == dict(event_type='editorial-merged', client_payload=dict(before='b'*40, after='d'*40, pr=1))
+    if f.get('dispatch_accepted_then_error'):
+        sys.stderr.write('gh: Server Error (HTTP 502)\\n'); sys.exit(1)
+    sys.exit(0)
 if '/rules/branches/' in url:
     expr = a[a.index('--jq') + 1] if '--jq' in a else ''
     for rule in f.get('rules', []):
@@ -129,7 +149,10 @@ elif '/status?' in url:
     assert '/commits/' + 'a'*40 + '/' in url
     output({'total_count': f.get('status_count', len(f['statuses'])), 'statuses': f['statuses']})
 elif '/commits/' in url and url.endswith('/pulls'): output(f.get('commit_pulls', []))
-elif '/commits/' in url: output({'parents': [{'sha': 'b'*40}]})
+elif '/commits/' in url:
+    assert url.endswith('/' + 'd'*40), url
+    msg = root / 'commit_message'
+    output({'parents': [{'sha': 'b'*40}], 'commit': {'message': msg.read_text() if msg.exists() else 'Unrelated merge'}})
 elif url.count('/') == 2: print('main')
 else: sys.exit('unexpected endpoint: ' + url)
 '''
@@ -309,26 +332,35 @@ class PublicationGate(unittest.TestCase):
         self.assertEqual(sum('/dispatches' in str(c) for c in calls), 1)
         self.assertEqual(sorted('a concurrent evaluation claimed' in r.stdout for r in results), [False, True])
 
-    def test_a_claim_that_cannot_be_settled_still_sends_one_dispatch_with_a_warning(self):
+    def test_a_claim_that_cannot_be_settled_does_not_risk_a_duplicate_dispatch(self):
         server = 'Server Error (HTTP 502)'
         denied = 'Resource not accessible by integration (HTTP 403)'
-        # (claim failures before an answer, its message, ref already there, dispatches, warned)
-        for fails, message, claimed, sent, warned in [(0, server, False, 1, False), (1, server, False, 1, False), (99, server, False, 1, True),
-                                                       (99, denied, False, 1, True), (1, server, True, 1, True), (0, server, True, 0, False)]:
+        for fails, message, claimed, sent, code in [(0, server, False, 1, 0), (1, server, False, 1, 0), (99, server, False, 0, 1),
+                                                    (99, denied, False, 0, 1), (1, server, True, 0, 1), (0, server, True, 0, 0)]:
             f = fixture(); f['claimed'] = claimed; f['fail'] = {'/git/refs': dict(times=fails, message=message, write=True)}
             with self.subTest(fails=fails, message=message, claimed=claimed):
                 r, merged, calls = self.run_gate(f)
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertTrue(merged)
                 self.assertEqual(sum('/dispatches' in str(c) for c in calls), sent, r.stdout)
-                self.assertEqual('could not be claimed' in r.stdout, warned, r.stdout)
                 self.assertLessEqual(sum('/git/refs' in str(c) for c in calls), 3)
+
+    def test_an_uncertain_merge_sends_once_only_when_it_is_this_evaluations_merge(self):
+        for owner, extra, merges, sends in [('our', {}, 1, 1), ('our', {'settle_after_busy': True}, 2, 1),
+                                             ('our', {'empty_merge_response': True}, 1, 1), ('other', {}, 1, 0)]:
+            with self.subTest(owner=owner, extra=extra):
+                f = fixture(); f.update(commit_then_error=owner, **extra)
+                r, merged, calls = self.run_gate(f)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), merges)
+                self.assertEqual(sum('/git/refs' in str(c) for c in calls), sends)
+                self.assertEqual(sum('/dispatches' in str(c) for c in calls), sends)
 
     def test_a_merge_refused_because_another_evaluation_merged_sends_nothing(self):
         f = fixture(); f['merged_elsewhere'] = True
         r, attempted, calls = self.run_gate(f)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('merged by a concurrent evaluation', r.stdout)
+        self.assertIn('merged by another operation', r.stdout)
         self.assertFalse(any('/dispatches' in str(c) or '/git/refs' in str(c) for c in calls))
 
     # 2026-11-11: christianlehman.com #132 duplicated #131, which merged a minute earlier, so its green
@@ -382,12 +414,12 @@ class PublicationGate(unittest.TestCase):
                 self.assertEqual(sum('-X' in c and 'PUT' in c for c in calls), tries, r.stdout)
                 self.assertFalse(any('/dispatches' in str(c) for c in calls))
 
-    def test_a_dispatch_that_fails_after_the_claim_still_fails_the_evaluation(self):
-        f = fixture(); f['fail'] = {'/dispatches': dict(times=99)}
+    def test_an_uncertain_dispatch_fails_without_replay(self):
+        f = fixture(); f['dispatch_accepted_then_error'] = True
         r, merged, calls = self.run_gate(f)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('editorial-merged was not sent', r.stdout)
-        self.assertEqual(sum('/dispatches' in str(c) for c in calls), 3)
+        self.assertIn('editorial-merged delivery unconfirmed', r.stdout)
+        self.assertEqual(sum('/dispatches' in str(c) for c in calls), 1)
 
     # 2026-11-05: jaxonparrott.com main is to require jp-overlap, a status the Gateway posts within ten
     # minutes. A Dependabot head is green sooner: the gate tried one merge, GitHub refused it, and no
