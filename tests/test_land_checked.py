@@ -23,6 +23,14 @@ import json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ['FIXTURE'])
 f = json.loads((root / 'fixture.json').read_text())
 a = [x for x in sys.argv[1:] if x != '--paginate']
+refuse = f.get('refuse', {})
+hit = next((k for k, v in refuse.items() if v > 0 and a[0] == 'api' and '-X' not in a and k in a[1]), None)
+if hit:
+    refuse[hit] -= 1
+    f.setdefault('refused', []).append(hit)
+    (root / 'fixture.json').write_text(json.dumps(f))
+    sys.stderr.write('gh: Server Error (HTTP 502)\n')
+    sys.exit(1)
 if '-X' in a:
     path = a[a.index('-X') + 2]
     assert a[a.index('-X') + 1] == 'POST' and '/statuses/' in path, a
@@ -97,7 +105,7 @@ class LandChecked(unittest.TestCase):
     def setUpClass(cls):
         assert shutil.which('jq'), 'the gh stub applies --jq with jq, as gh does'
 
-    def land(self, builds, other=None, rounds=6, minutes=15, after_rebase='', required=None, checks=None, workflows='', dispatch_state='success', extra_statuses=None, jobs=None, drop_first_push=False, fake_clock=False, running_reads=0):
+    def land(self, builds, other=None, rounds=6, minutes=15, after_rebase='', required=None, checks=None, workflows='', dispatch_state='success', extra_statuses=None, jobs=None, drop_first_push=False, fake_clock=False, running_reads=0, refuse=None):
         """Lands one producer commit; builds lists Vercel's states per distinct commit, read by read.
         other ('add' or 'conflict') is another writer's commit, which becomes main at the first read."""
         d = Path(tempfile.mkdtemp())
@@ -141,7 +149,7 @@ class LandChecked(unittest.TestCase):
         for name, body in stub_files:
             (stubs / name).write_text(body)
             (stubs / name).chmod(0o755)
-        (d / 'fixture.json').write_text(json.dumps(dict(builds=builds, move_to=move_to, seen=[], reads=[], required=required if required is not None else ['Vercel'], checks=checks or [], dispatch_state=dispatch_state, extra_statuses=extra_statuses or [], drop_first_push=drop_first_push, running_reads=running_reads, **({'jobs': jobs} if jobs is not None else {}))))
+        (d / 'fixture.json').write_text(json.dumps(dict(builds=builds, move_to=move_to, seen=[], reads=[], required=required if required is not None else ['Vercel'], checks=checks or [], dispatch_state=dispatch_state, extra_statuses=extra_statuses or [], drop_first_push=drop_first_push, running_reads=running_reads, refuse=refuse or {}, **({'jobs': jobs} if jobs is not None else {}))))
         output = d / 'output'
         output.write_text('')
         env.update(PATH=str(stubs) + os.pathsep + env['PATH'], FIXTURE=str(d), ORIGIN=str(origin), BRANCH=BRANCH,
@@ -158,7 +166,7 @@ class LandChecked(unittest.TestCase):
 
         return SimpleNamespace(
             code=result.returncode, log=result.stdout + result.stderr, base=base, ours=ours, other=move_to,
-            main=at('refs/heads/main'), land=at('refs/heads/' + BRANCH), retry=at('refs/heads/' + BRANCH + '-retry'), seen=f['seen'], reads=f['reads'], dispatches=f.get('dispatches', []), posted=f.get('posted', []),
+            main=at('refs/heads/main'), land=at('refs/heads/' + BRANCH), retry=at('refs/heads/' + BRANCH + '-retry'), seen=f['seen'], reads=f['reads'], dispatches=f.get('dispatches', []), posted=f.get('posted', []), refused=f.get('refused', []),
             outputs=dict(line.split('=', 1) for line in output.read_text().splitlines()),
             git=lambda *args: git(work, *args), work=work)
 
@@ -310,6 +318,20 @@ class LandChecked(unittest.TestCase):
         self.assertEqual(r.code, 0, r.log)
         self.assertEqual(len(r.dispatches), 2)
 
+    def test_a_refused_read_is_read_again_and_the_commit_lands(self):
+        # MR Findings 2026-12-06, run 47629341312: one HTTP 502 on the main-requirements read mid-wait
+        # stopped the landing with "reading main requirements failed" although the checks then passed.
+        for path in ['/rules/branches/', '/status?', '/check-runs?', '/actions/workflows/', '/jobs']:
+            with self.subTest(path):
+                r = self.land([['none']], required=['source'], checks=[{'name': 'source', 'conclusion': 'success', 'app': {'id': 15368}}], workflows='source.yml', refuse={path: 3})
+                self.assertEqual(r.code, 0, r.log)
+                self.assertEqual((r.main, r.posted, r.refused), (r.ours, [['source', r.ours]], [path] * 3))
+
+    def test_a_read_github_keeps_refusing_still_stops_visibly(self):
+        r = self.land([['success']], refuse={'/rules/branches/': 4})
+        self.assertEqual(r.code, 1, r.log)
+        self.assertEqual((r.main, r.land, r.outputs), (r.base, r.ours, {}))
+        self.assertIn('reading main requirements failed', r.log)
 
     def test_dropped_vercel_push_repushes_once_and_lands(self):
         # Paralax 2026-11-24, run 45454039738: GitHub dropped the push webhook for land/,
