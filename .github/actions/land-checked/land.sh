@@ -13,13 +13,26 @@ stop() {
   exit 1
 }
 
+# GitHub answers an occasional read with a 5xx or drops it: MR Findings 2026-12-06, run 47629341312, lost a
+# landing to one 502 on the requirements read mid-wait. A read gets four tries a poll apart; a read GitHub
+# keeps refusing still stops the run. Writes (push, dispatch, status) are never repeated.
+gh_read() {
+  local out try
+  for try in 1 2 3 4; do
+    if out=$(gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+    [ "$try" -lt 4 ] || return 1
+    echo "::warning::GitHub refused a read (try $try of 4); reading again in 15s" >&2
+    sleep 15
+  done
+}
+
 for round in $(seq "$ROUNDS"); do
   sha=$(git rev-parse HEAD)
   git push --force origin "HEAD:refs/heads/$branch" || stop "pushing $branch failed"
   declare -A dispatched_after=() reported=()
   while IFS= read -r workflow_file; do
     [ -z "$workflow_file" ] && continue
-    dispatched_after["$workflow_file"]=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=workflow_dispatch&per_page=100" --jq '.workflow_runs | map(.id) | max // 0') || stop "reading prior $workflow_file runs failed"
+    dispatched_after["$workflow_file"]=$(gh_read "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=workflow_dispatch&per_page=100" --jq '.workflow_runs | map(.id) | max // 0') || stop "reading prior $workflow_file runs failed"
     gh workflow run "$workflow_file" --repo "$GITHUB_REPOSITORY" --ref "$branch" || stop "dispatching $workflow_file failed"
   done <<< "${CHECK_WORKFLOWS:-}"
   echo "Check $round of $ROUNDS: waiting up to $BUILD_MINUTES min on $sha ($branch)"
@@ -28,14 +41,14 @@ for round in $(seq "$ROUNDS"); do
   repush_at=$(( started + 60 ))
   repushed=false
   while :; do
-    ruled=$(gh api --paginate "repos/$GITHUB_REPOSITORY/rules/branches/main" --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]' | jq -sc 'unique_by(.context, .integration_id)') || stop "reading main requirements failed"
+    ruled=$(gh_read --paginate "repos/$GITHUB_REPOSITORY/rules/branches/main" --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]' | jq -sc 'unique_by(.context, .integration_id)') || stop "reading main requirements failed"
     # Existing sites without a native required context retain their build gate.
     if [ "$ruled" = '[]' ] || [ -z "${CHECK_WORKFLOWS:-}" ]; then
       ruled=$(jq -c '. + [{context:"Vercel"}] | unique_by(.context, .integration_id)' <<< "$ruled")
     fi
-    status=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100") || stop "reading statuses failed"
+    status=$(gh_read "repos/$GITHUB_REPOSITORY/commits/$sha/status?per_page=100") || stop "reading statuses failed"
     if [ -n "${CHECK_WORKFLOWS:-}" ]; then
-      runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100") || stop "reading check runs failed"
+      runs=$(gh_read "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=100") || stop "reading check runs failed"
     else
       runs='{"total_count":0,"check_runs":[]}'
       status=$(jq --argjson ruled "$ruled" '.statuses |= map(select(.context == "Vercel" or (.context as $name | $ruled | any(.context == $name))))' <<< "$status")
@@ -53,11 +66,11 @@ for round in $(seq "$ROUNDS"); do
     running=false
     while IFS= read -r workflow_file; do
       [ -z "$workflow_file" ] && continue
-      latest=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=workflow_dispatch&per_page=100" --jq '[.workflow_runs[] | select(.head_sha == "'"$sha"'" and .id > '"${dispatched_after[$workflow_file]}"')] | sort_by(.id) | last | "\(.id // 0) \(.conclusion // "pending") \(.status // "queued")"') || stop "reading dispatched $workflow_file failed"
+      latest=$(gh_read "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=workflow_dispatch&per_page=100" --jq '[.workflow_runs[] | select(.head_sha == "'"$sha"'" and .id > '"${dispatched_after[$workflow_file]}"')] | sort_by(.id) | last | "\(.id // 0) \(.conclusion // "pending") \(.status // "queued")"') || stop "reading dispatched $workflow_file failed"
       read -r run_id dispatched run_status <<< "$latest"
       case "$dispatched" in
         success)
-          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | "\(.name)\t\(.html_url)"') || stop "reading $workflow_file jobs failed"
+          jobs=$(gh_read "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "success") | "\(.name)\t\(.html_url)"') || stop "reading $workflow_file jobs failed"
           while IFS=$'\t' read -r job url; do
             [ -z "$job" ] || [ -n "${reported[$job]:-}" ] && continue
             jq -e --arg n "$job" 'any(.[]; .context == $n)' <<< "$ruled" >/dev/null || continue
