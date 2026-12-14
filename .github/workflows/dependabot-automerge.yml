@@ -172,7 +172,8 @@ jobs:
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.draft == false &&
        (github.event.pull_request.user.login == 'dependabot[bot]' ||
-        (inputs.editorial-required-checks != '' &&
+        ((github.event.action == 'ready_for_review' || github.event.action == 'reopened') &&
+         inputs.editorial-required-checks != '' &&
          !startsWith(github.event.pull_request.head.ref, 'land/') &&
          github.event.pull_request.head.repo.full_name == github.repository &&
          github.event.pull_request.base.ref == github.event.repository.default_branch))) ||
@@ -180,10 +181,13 @@ jobs:
        inputs.editorial-required-checks != '' &&
        format(',{0},', join(github.event.branches.*.name, ',')) != format(',{0},', github.event.repository.default_branch)) ||
       (github.event_name == 'workflow_run' && inputs.editorial-required-checks != '' &&
+       (github.event.workflow_run.conclusion == 'success' ||
+        github.event.workflow_run.conclusion == 'skipped' ||
+        github.event.workflow_run.conclusion == 'neutral') &&
        github.event.workflow_run.head_branch != github.event.repository.default_branch &&
        !startsWith(github.event.workflow_run.head_branch, 'land/') &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       prs: ${{ steps.find.outputs.prs }}
@@ -286,7 +290,7 @@ jobs:
       fail-fast: false
       matrix:
         pr: ${{ fromJSON(needs.resolve.outputs.prs) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: ${{ matrix.pr.kind == 'editorial' && 5 || 50 }}
     # Dependabot: one evaluation per PR, and a newer one supersedes the wait on the
     # old. Editorial: every evaluation is its own group, so none is queued behind,

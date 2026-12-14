@@ -46,7 +46,7 @@ permissions:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       internal_links: ${{ steps.detect.outputs.internal_links }}
       schema: ${{ steps.detect.outputs.schema }}
@@ -182,7 +182,7 @@ jobs:
   internal-links:
     needs: changes
     if: ${{ inputs.internal-links-config != '' && needs.changes.outputs.internal_links == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     concurrency:
       group: site-integrity-links-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: true
@@ -208,7 +208,7 @@ jobs:
   schema:
     needs: changes
     if: ${{ inputs.schema-command != '' && needs.changes.outputs.schema == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     concurrency:
       group: site-integrity-schema-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: true
