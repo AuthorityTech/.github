@@ -50,7 +50,7 @@ permissions:
 
 jobs:
   paths:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       match: ${{ steps.match.outputs.match }}
