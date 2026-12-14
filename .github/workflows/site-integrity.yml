@@ -45,11 +45,11 @@ permissions:
   contents: read
 
 jobs:
-  changes:
+  site-integrity:
     runs-on: ubuntu-slim
-    outputs:
-      internal_links: ${{ steps.detect.outputs.internal_links }}
-      schema: ${{ steps.detect.outputs.schema }}
+    concurrency:
+      group: site-integrity-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: true
 
     steps:
       - name: Checkout site repo
@@ -72,18 +72,9 @@ jobs:
           : > "$FILES"
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" && -n "${GITHUB_BASE_REF:-}" ]]; then
-            # Never fetch the base ref with --depth. actions/checkout above made a
-            # complete clone (fetch-depth: 0), and a shallow fetch into a complete
-            # clone re-grafts it: git writes .git/shallow, the base branch loses its
-            # ancestry, and "origin/<base>...HEAD" dies with "no merge base" whenever
-            # the PR branch is behind a base branch that has moved. On these repos an
-            # automated publisher writes the base branch every few minutes, so that
-            # race fired constantly and made the dependent jobs skip.
             git fetch --no-tags --force origin \
               "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
 
-            # Prefer the base SHA carried by the event: it is the base as it stood
-            # when the run was queued, so it cannot drift mid-run.
             BASE_REF_NAME="origin/${GITHUB_BASE_REF}"
             BASE="${PR_BASE_SHA:-}"
             if [[ -z "$BASE" ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
@@ -100,8 +91,6 @@ jobs:
             if [[ -n "$MERGE_BASE" ]]; then
               git diff --name-only "$MERGE_BASE" HEAD > "$FILES"
             else
-              # Fail safe, not silent: an undetermined change set must widen coverage,
-              # never remove it. An empty list makes every gated job run.
               echo "::warning::site-integrity: could not resolve a merge base against ${GITHUB_BASE_REF}; running all gated checks."
               : > "$FILES"
             fi
@@ -126,12 +115,6 @@ jobs:
               .filter(Boolean);
           }
 
-          // Translate one glob in a SINGLE pass. Two sequential passes are wrong:
-          // `**` -> `.*` followed by `*` -> `[^/]*` rewrites the `*` the first pass
-          // just emitted, so `content/**` compiled to `^content/.[^/]*$` — one
-          // directory level, never nested. Every content file we ship sits two
-          // levels deep (content/<lane>/<slug>.md), so every `**` gate silently
-          // reported false and its job reported `skipped` while reading as green.
           function globToRegex(glob) {
             const source = glob
               .replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -139,9 +122,6 @@ jobs:
             return new RegExp(`^${source}$`);
           }
 
-          // Regression lock, inline because this compiler has exactly one copy and
-          // no test file can travel with it. A broken compiler must fail the run
-          // loudly, never gate the jobs dark.
           for (const [glob, path] of [
             ['content/**', 'content/glossary/answer-engine-optimization.md'],
             ['packages/**', 'packages/schema/src/index.ts'],
@@ -168,8 +148,6 @@ jobs:
           const internalLinks = matches(patterns('INTERNAL_LINKS_PATHS'));
           const schema = matches(patterns('SCHEMA_PATHS'));
 
-          // Say what was seen. Without this the only readable symptom of a mis-gate
-          // is a job reporting `skipped`, which reads like a queue state.
           console.log(`site-integrity: ${files.length} changed file(s) in scope`);
           console.log(files.slice(0, 50).map((file) => `  ${file}`).join('\n'));
           if (files.length > 50) console.log(`  ... and ${files.length - 50} more`);
@@ -179,25 +157,15 @@ jobs:
           fs.appendFileSync(out, `schema=${schema}\n`);
           NODE
 
-  internal-links:
-    needs: changes
-    if: ${{ inputs.internal-links-config != '' && needs.changes.outputs.internal_links == 'true' }}
-    runs-on: ubuntu-slim
-    concurrency:
-      group: site-integrity-links-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: true
-
-    steps:
-      - name: Checkout site repo
-        uses: actions/checkout@v6
-
       - name: Setup Node
+        if: ${{ (inputs.internal-links-config != '' && steps.detect.outputs.internal_links == 'true') || (inputs.schema-command != '' && steps.detect.outputs.schema == 'true') }}
         uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node-version }}
           cache: npm
 
       - name: Run shared internal link checks
+        if: ${{ inputs.internal-links-config != '' && steps.detect.outputs.internal_links == 'true' }}
         uses: AuthorityTech/.github/.github/actions/site-integrity@main
         with:
           install-command: ""
@@ -205,25 +173,8 @@ jobs:
           schema-command: ""
           extra-commands: ""
 
-  schema:
-    needs: changes
-    if: ${{ inputs.schema-command != '' && needs.changes.outputs.schema == 'true' }}
-    runs-on: ubuntu-slim
-    concurrency:
-      group: site-integrity-schema-${{ github.repository }}-${{ github.ref }}
-      cancel-in-progress: true
-
-    steps:
-      - name: Checkout site repo
-        uses: actions/checkout@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: ${{ inputs.node-version }}
-          cache: npm
-
       - name: Run shared schema checks
+        if: ${{ inputs.schema-command != '' && steps.detect.outputs.schema == 'true' }}
         uses: AuthorityTech/.github/.github/actions/site-integrity@main
         with:
           install-command: ${{ inputs.install-command }}
